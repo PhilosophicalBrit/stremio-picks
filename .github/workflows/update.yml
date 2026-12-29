@@ -24,6 +24,9 @@ jobs:
           STREMIO_EMAIL: ${{ secrets.STREMIO_EMAIL }}
           STREMIO_PASSWORD: ${{ secrets.STREMIO_PASSWORD }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          JUSTWATCH: ${{ secrets.JUSTWATCH }}
+          LIKED_URL: ${{ secrets.LIKED_URL }}
+          LOVED_URL: ${{ secrets.LOVED_URL }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: public

@@ -1,6 +1,7 @@
 """Builds a static Stremio catalog of unseen movies and series from your Stremio history.
 Runs in GitHub Actions. Logs are public on a public repo, so only counts are printed."""
 import datetime, gzip, io, json, os, pathlib, time, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 STREMIO = "https://api.strem.io/api/"
 TMDB = "https://api.themoviedb.org/3"
@@ -10,6 +11,7 @@ MIN_RATING, IMDB_MIN_VOTES = 6.0, 1000   # quality cut-off uses IMDb ratings
 # Movies from before MODERN_FROM must be especially good, and still rank lower.
 MODERN_FROM = "2000"
 OLD_MIN_RATING, OLD_WEIGHT = 7.5, 0.5
+JW_SEEDS, DISLIKE = 200, 0.75   # newest JustWatch likes used; penalty per disliked title
 
 def fetch(url, body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
@@ -79,7 +81,53 @@ def tmdb_id(stremio_id, kind):
         return found[0]["id"] if found else None
     return None
 
-def picks(items, stremio_type, ratings):
+def norm(title):
+    return "".join(c for c in title.casefold() if c.isalnum())
+
+def justwatch():
+    """Optional JUSTWATCH secret: lines of m|t~title~year~l|d|blank, newest first."""
+    rows = []
+    for line in os.environ.get("JUSTWATCH", "").splitlines():
+        parts = line.strip().split("~")
+        if len(parts) >= 4 and parts[0] in ("m", "t") and parts[-2].isdigit():
+            rows.append(("movie" if parts[0] == "m" else "series", "~".join(parts[1:-2]),
+                         int(parts[-2]), parts[-1]))
+    return rows
+
+def rated_in_stremio():
+    """Optional LIKED_URL / LOVED_URL secrets (the add-ons' private install links).
+    -> {(type, id): weight}. Errors are swallowed so the links never reach the public log."""
+    out = {}
+    for var, weight in (("LIKED_URL", 1.5), ("LOVED_URL", 2.0)):
+        url = os.environ.get(var, "").strip().replace("stremio://", "https://")
+        if not url:
+            continue
+        try:
+            base = url.rsplit("/manifest.json", 1)[0]
+            for c in fetch(base + "/manifest.json")["catalogs"]:
+                metas = fetch(f"{base}/catalog/{c['type']}/{urllib.parse.quote(c['id'])}.json")["metas"]
+                for m in metas:
+                    out[(c["type"], m["id"])] = weight
+                print(f"{var} {c['type']}: {len(metas)}")
+        except Exception:
+            print(f"Could not read {var}; carrying on without it")
+    return out
+
+def search(kind, title, year):
+    field = "primary_release_year" if kind == "movie" else "first_air_date_year"
+    found = tmdb(f"/search/{kind}", query=title, **{field: year})["results"]
+    return found[0]["id"] if found else None
+
+def recommendations(kind, seed):
+    """seed is (weight, stremio id or None, title, year)."""
+    weight, sid, title, year = seed
+    try:
+        tid = tmdb_id(sid, kind) if sid else search(kind, title, year)
+        return weight, tmdb(f"/{kind}/{tid}/recommendations")["results"] if tid else []
+    except Exception:
+        return weight, []
+
+def picks(items, stremio_type, ratings, history=(), rated=None):
     kind, title, date = (("movie", "title", "release_date") if stremio_type == "movie"
                          else ("tv", "name", "first_air_date"))
     # Anything in the library at all (even one episode) is treated as seen.
@@ -89,17 +137,21 @@ def picks(items, stremio_type, ratings):
                    key=lambda i: (i.get("state") or {}).get("lastWatched") or "", reverse=True)[:SEEDS]
     print(f"{stremio_type}: using {len(seeds)} recently watched")
 
+    mine = [h for h in history if h[0] == stremio_type]
+    jw_seen = {(norm(t), y) for _, t, y, _ in mine}
+    liked = [h for h in mine if h[3] == "l"][:JW_SEEDS]
+    seed_list = [(1 - rank / (2 * SEEDS), i["_id"], None, None) for rank, i in enumerate(seeds)]
+    seed_list += [(1 - rank / (2 * JW_SEEDS), None, t, y) for rank, (_, t, y, _) in enumerate(liked)]
+    seed_list += [(w, sid, None, None) for (kind_, sid), w in (rated or {}).items() if kind_ == stremio_type]
+    seed_list += [(-DISLIKE, None, t, y) for _, t, y, f in mine if f == "d"]
+    print(f"{stremio_type}: {len(mine)} from JustWatch, {len(seed_list)} seeds")
+
     scores, info = {}, {}
-    for rank, item in enumerate(seeds):
-        try:
-            tid = tmdb_id(item["_id"], kind)
-            recs = tmdb(f"/{kind}/{tid}/recommendations")["results"] if tid else []
-        except Exception:
-            continue
-        weight = 1 - rank / (2 * SEEDS)
-        for pos, r in enumerate(recs):
-            scores[r["id"]] = scores.get(r["id"], 0) + weight * (1 - pos / 40)
-            info[r["id"]] = r
+    with ThreadPoolExecutor(8) as pool:
+        for weight, recs in pool.map(lambda x: recommendations(kind, x), seed_list):
+            for pos, r in enumerate(recs):
+                scores[r["id"]] = scores.get(r["id"], 0) + weight * (1 - pos / 40)
+                info[r["id"]] = r
 
     today = datetime.date.today().isoformat()
     metas = []
@@ -112,6 +164,11 @@ def picks(items, stremio_type, ratings):
     for tid in ranked:
         r = info[tid]
         released = r.get(date) or ""
+        if scores[tid] <= 0:
+            continue
+        year = int(released[:4] or 0)
+        if any((norm(r.get(title, "")), year + d) in jw_seen for d in (-1, 0, 1)):
+            continue
         if (not released or released > today or r.get("vote_count", 0) < MIN_VOTES
                 or f"tmdb:{tid}" in seen_ids or r.get(title, "").casefold() in seen_names):
             continue
@@ -136,9 +193,12 @@ def main():
     items = library()
     print(f"Library: {len(items)} titles")
     ratings = imdb_ratings()
+    history, rated = justwatch(), rated_in_stremio()
+    seen_ids = {i["_id"] for i in items}
+    items = items + [{"_id": sid, "type": t} for t, sid in rated if sid not in seen_ids]
     out = pathlib.Path("public")
     for stremio_type in ("movie", "series"):
-        metas = picks(items, stremio_type, ratings)
+        metas = picks(items, stremio_type, ratings, history, rated)
         (out / "catalog" / stremio_type).mkdir(parents=True, exist_ok=True)
         (out / "catalog" / stremio_type / "picks.json").write_text(json.dumps({"metas": metas}))
         print(f"Wrote {len(metas)} {stremio_type} picks")
