@@ -130,6 +130,16 @@ def recommendations(kind, seed):
     except Exception:
         return weight, []
 
+def finished_date(tid):
+    """When a series ended. One that is still running counts as modern."""
+    try:
+        show = tmdb(f"/tv/{tid}")
+    except Exception:
+        return tid, None          # unknown: fall back to the first-aired date
+    if show.get("status") in ("Ended", "Canceled"):
+        return tid, show.get("last_air_date") or None
+    return tid, "9999"
+
 def picks(items, stremio_type, ratings, history=(), rated=None):
     kind, title, date = (("movie", "title", "release_date") if stremio_type == "movie"
                          else ("tv", "name", "first_air_date"))
@@ -159,8 +169,16 @@ def picks(items, stremio_type, ratings, history=(), rated=None):
     today = datetime.date.today().isoformat()
     metas = []
     # Better rated titles move up: the match score is scaled by the rating squared.
+    # Movies are dated by release, series by when they finished.
+    dated = {t: info[t].get(date) or "" for t in scores}
+    if stremio_type == "series":
+        early = [t for t in scores if scores[t] > 0 and dated[t] < MODERN_FROM]
+        with ThreadPoolExecutor(8) as pool:
+            for t, ended in pool.map(finished_date, early):
+                dated[t] = ended or dated[t]
+
     def old(t):
-        return (info[t].get(date) or "") < MODERN_FROM
+        return dated[t] < MODERN_FROM
 
     ranked = sorted(scores, key=lambda t: scores[t] * (info[t].get("vote_average", 0) / 10) ** 2
                     * (OLD_WEIGHT if old(t) else 1), reverse=True)
