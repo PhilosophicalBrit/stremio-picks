@@ -4,7 +4,7 @@ import datetime, json, os, pathlib, time, urllib.parse, urllib.request
 
 STREMIO = "https://api.strem.io/api/"
 TMDB = "https://api.themoviedb.org/3"
-SEEDS, PICKS, MIN_VOTES = 60, 40, 50
+SEEDS, PICKS, MIN_VOTES = 60, 80, 50
 
 def fetch(url, body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
