@@ -6,6 +6,9 @@ STREMIO = "https://api.strem.io/api/"
 TMDB = "https://api.themoviedb.org/3"
 SEEDS, PICKS, MIN_VOTES = 60, 80, 50
 MIN_RATING = 6.0   # TMDB score out of 10
+# Movies from before MODERN_FROM must be especially good, and still rank lower.
+MODERN_FROM = "2000"
+OLD_MIN_RATING, OLD_MIN_VOTES, OLD_WEIGHT = 7.5, 500, 0.5
 
 def fetch(url, body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
@@ -84,14 +87,19 @@ def picks(items, stremio_type):
     today = datetime.date.today().isoformat()
     metas = []
     # Better rated titles move up: the match score is scaled by the rating squared.
-    ranked = sorted(scores, key=lambda t: scores[t] * (info[t].get("vote_average", 0) / 10) ** 2,
-                    reverse=True)
+    def old(t):
+        return stremio_type == "movie" and (info[t].get(date) or "") < MODERN_FROM
+
+    ranked = sorted(scores, key=lambda t: scores[t] * (info[t].get("vote_average", 0) / 10) ** 2
+                    * (OLD_WEIGHT if old(t) else 1), reverse=True)
     for tid in ranked:
         r = info[tid]
         released = r.get(date) or ""
         if (not released or released > today or r.get("vote_count", 0) < MIN_VOTES
                 or r.get("vote_average", 0) < MIN_RATING
                 or f"tmdb:{tid}" in seen_ids or r.get(title, "").casefold() in seen_names):
+            continue
+        if old(tid) and (r.get("vote_average", 0) < OLD_MIN_RATING or r.get("vote_count", 0) < OLD_MIN_VOTES):
             continue
         try:
             imdb = tmdb(f"/{kind}/{tid}/external_ids").get("imdb_id")
