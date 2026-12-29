@@ -5,12 +5,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 STREMIO = "https://api.strem.io/api/"
 TMDB = "https://api.themoviedb.org/3"
-SEEDS, PICKS, MIN_VOTES = 60, 80, 50
+SEEDS, MIN_VOTES = 60, 50
+# What gets in, for both movies and series, lives in criteria.json.
+CRITERIA = json.loads(pathlib.Path(__file__).with_name("criteria.json").read_text())
 IMDB_RATINGS = "https://datasets.imdbws.com/title.ratings.tsv.gz"
-MIN_RATING, IMDB_MIN_VOTES = 6.0, 1000   # quality cut-off uses IMDb ratings
-# Movies from before MODERN_FROM must be especially good, and still rank lower.
-MODERN_FROM = "2000"
-OLD_MIN_RATING, OLD_WEIGHT = 7.5, 0.5
+MIN_RATING, IMDB_MIN_VOTES = CRITERIA["imdb_min_rating"], CRITERIA["imdb_min_votes"]
+# Titles from before MODERN_FROM must be especially good, and still rank lower.
+MODERN_FROM = str(CRITERIA["modern_from"])
+OLD_MIN_RATING, OLD_WEIGHT = CRITERIA["old_min_imdb_rating"], CRITERIA["old_score_weight"]
+PICKS = CRITERIA["picks_per_list"]
 JW_SEEDS, DISLIKE = 200, 0.75   # newest JustWatch likes used; penalty per disliked title
 
 def fetch(url, body=None, headers=None):
@@ -157,7 +160,7 @@ def picks(items, stremio_type, ratings, history=(), rated=None):
     metas = []
     # Better rated titles move up: the match score is scaled by the rating squared.
     def old(t):
-        return stremio_type == "movie" and (info[t].get(date) or "") < MODERN_FROM
+        return (info[t].get(date) or "") < MODERN_FROM
 
     ranked = sorted(scores, key=lambda t: scores[t] * (info[t].get("vote_average", 0) / 10) ** 2
                     * (OLD_WEIGHT if old(t) else 1), reverse=True)

@@ -1,0 +1,8 @@
+{
+  "imdb_min_rating": 6.0,
+  "imdb_min_votes": 1000,
+  "modern_from": 2000,
+  "old_min_imdb_rating": 7.5,
+  "old_score_weight": 0.5,
+  "picks_per_list": 80
+}
