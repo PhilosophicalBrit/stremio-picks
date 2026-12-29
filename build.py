@@ -1,14 +1,15 @@
 """Builds a static Stremio catalog of unseen movies and series from your Stremio history.
 Runs in GitHub Actions. Logs are public on a public repo, so only counts are printed."""
-import datetime, json, os, pathlib, time, urllib.parse, urllib.request
+import datetime, gzip, io, json, os, pathlib, time, urllib.parse, urllib.request
 
 STREMIO = "https://api.strem.io/api/"
 TMDB = "https://api.themoviedb.org/3"
 SEEDS, PICKS, MIN_VOTES = 60, 80, 50
-MIN_RATING = 6.0   # TMDB score out of 10
+IMDB_RATINGS = "https://datasets.imdbws.com/title.ratings.tsv.gz"
+MIN_RATING, IMDB_MIN_VOTES = 6.0, 1000   # quality cut-off uses IMDb ratings
 # Movies from before MODERN_FROM must be especially good, and still rank lower.
 MODERN_FROM = "2000"
-OLD_MIN_RATING, OLD_MIN_VOTES, OLD_WEIGHT = 7.5, 500, 0.5
+OLD_MIN_RATING, OLD_WEIGHT = 7.5, 0.5
 
 def fetch(url, body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
@@ -21,6 +22,22 @@ def fetch(url, body=None, headers=None):
             if attempt == 2:
                 raise
             time.sleep(3)
+
+def imdb_ratings():
+    """IMDb id -> (rating, votes), keeping only titles that could pass the cut-off."""
+    req = urllib.request.Request(IMDB_RATINGS, headers={"User-Agent": "stremio-picks"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = gzip.decompress(r.read())
+    ratings = {}
+    lines = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8")
+    next(lines)  # header
+    for line in lines:
+        tid, rating, votes = line.split("\t")
+        if float(rating) >= MIN_RATING and int(votes) >= IMDB_MIN_VOTES:
+            ratings[tid] = (float(rating), int(votes))
+    if not ratings:
+        raise SystemExit("IMDb ratings file was empty, so the previous lists were left in place.")
+    return ratings
 
 def stremio(method, body):
     res = fetch(STREMIO + method, body)
@@ -62,7 +79,7 @@ def tmdb_id(stremio_id, kind):
         return found[0]["id"] if found else None
     return None
 
-def picks(items, stremio_type):
+def picks(items, stremio_type, ratings):
     kind, title, date = (("movie", "title", "release_date") if stremio_type == "movie"
                          else ("tv", "name", "first_air_date"))
     # Anything in the library at all (even one episode) is treated as seen.
@@ -96,16 +113,15 @@ def picks(items, stremio_type):
         r = info[tid]
         released = r.get(date) or ""
         if (not released or released > today or r.get("vote_count", 0) < MIN_VOTES
-                or r.get("vote_average", 0) < MIN_RATING
                 or f"tmdb:{tid}" in seen_ids or r.get(title, "").casefold() in seen_names):
-            continue
-        if old(tid) and (r.get("vote_average", 0) < OLD_MIN_RATING or r.get("vote_count", 0) < OLD_MIN_VOTES):
             continue
         try:
             imdb = tmdb(f"/{kind}/{tid}/external_ids").get("imdb_id")
         except Exception:
             continue
-        if not imdb or imdb in seen_ids:
+        if not imdb or imdb in seen_ids or imdb not in ratings:
+            continue
+        if old(tid) and ratings[imdb][0] < OLD_MIN_RATING:
             continue
         metas.append({"id": imdb, "type": stremio_type, "name": r[title],
                       "poster": f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None,
@@ -119,9 +135,10 @@ def picks(items, stremio_type):
 def main():
     items = library()
     print(f"Library: {len(items)} titles")
+    ratings = imdb_ratings()
     out = pathlib.Path("public")
     for stremio_type in ("movie", "series"):
-        metas = picks(items, stremio_type)
+        metas = picks(items, stremio_type, ratings)
         (out / "catalog" / stremio_type).mkdir(parents=True, exist_ok=True)
         (out / "catalog" / stremio_type / "picks.json").write_text(json.dumps({"metas": metas}))
         print(f"Wrote {len(metas)} {stremio_type} picks")
