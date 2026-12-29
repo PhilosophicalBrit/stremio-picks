@@ -5,6 +5,7 @@ import datetime, json, os, pathlib, time, urllib.parse, urllib.request
 STREMIO = "https://api.strem.io/api/"
 TMDB = "https://api.themoviedb.org/3"
 SEEDS, PICKS, MIN_VOTES = 60, 80, 50
+MIN_RATING = 6.0   # TMDB score out of 10
 
 def fetch(url, body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
@@ -82,10 +83,14 @@ def picks(items, stremio_type):
 
     today = datetime.date.today().isoformat()
     metas = []
-    for tid in sorted(scores, key=scores.get, reverse=True):
+    # Better rated titles move up: the match score is scaled by the rating squared.
+    ranked = sorted(scores, key=lambda t: scores[t] * (info[t].get("vote_average", 0) / 10) ** 2,
+                    reverse=True)
+    for tid in ranked:
         r = info[tid]
         released = r.get(date) or ""
         if (not released or released > today or r.get("vote_count", 0) < MIN_VOTES
+                or r.get("vote_average", 0) < MIN_RATING
                 or f"tmdb:{tid}" in seen_ids or r.get(title, "").casefold() in seen_names):
             continue
         try:
