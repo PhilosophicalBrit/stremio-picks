@@ -1,4 +1,4 @@
-"""Builds a static Stremio catalog of unseen movies from your Stremio history.
+"""Builds a static Stremio catalog of unseen movies and series from your Stremio history.
 Runs in GitHub Actions. Logs are public on a public repo, so only counts are printed."""
 import datetime, json, os, pathlib, time, urllib.parse, urllib.request
 
@@ -48,68 +48,75 @@ def library():
 def watched(item):
     s = item.get("state") or {}
     return bool(s.get("flaggedWatched") or s.get("timesWatched")
-                or (s.get("overallTimeWatched") or 0) > 20 * 60 * 1000)
+                or (s.get("overallTimeWatched") or 0) > (0 if item.get("type") == "series" else 20 * 60 * 1000))
 
-def tmdb_id(stremio_id):
+def tmdb_id(stremio_id, kind):
     if stremio_id.startswith("tmdb:"):
         return int(stremio_id.split(":")[1])
     if stremio_id.startswith("tt"):
-        found = tmdb(f"/find/{stremio_id}", external_source="imdb_id")["movie_results"]
+        found = tmdb(f"/find/{stremio_id}", external_source="imdb_id")[f"{kind}_results"]
         return found[0]["id"] if found else None
     return None
 
-def main():
-    items = library()
-    # Anything in the library at all is treated as seen or already known.
+def picks(items, stremio_type):
+    kind, title, date = (("movie", "title", "release_date") if stremio_type == "movie"
+                         else ("tv", "name", "first_air_date"))
+    # Anything in the library at all (even one episode) is treated as seen.
     seen_ids = {i["_id"] for i in items}
-    seen_names = {(i.get("name") or "").casefold() for i in items if i.get("type") == "movie"}
-    seeds = sorted((i for i in items if i.get("type") == "movie" and watched(i)),
+    seen_names = {(i.get("name") or "").casefold() for i in items if i.get("type") == stremio_type}
+    seeds = sorted((i for i in items if i.get("type") == stremio_type and watched(i)),
                    key=lambda i: (i.get("state") or {}).get("lastWatched") or "", reverse=True)[:SEEDS]
-    print(f"Library: {len(items)} titles, using {len(seeds)} recent movies")
+    print(f"{stremio_type}: using {len(seeds)} recently watched")
 
     scores, info = {}, {}
     for rank, item in enumerate(seeds):
         try:
-            mid = tmdb_id(item["_id"])
-            recs = tmdb(f"/movie/{mid}/recommendations")["results"] if mid else []
+            tid = tmdb_id(item["_id"], kind)
+            recs = tmdb(f"/{kind}/{tid}/recommendations")["results"] if tid else []
         except Exception:
             continue
         weight = 1 - rank / (2 * SEEDS)
-        for pos, m in enumerate(recs):
-            scores[m["id"]] = scores.get(m["id"], 0) + weight * (1 - pos / 40)
-            info[m["id"]] = m
+        for pos, r in enumerate(recs):
+            scores[r["id"]] = scores.get(r["id"], 0) + weight * (1 - pos / 40)
+            info[r["id"]] = r
 
     today = datetime.date.today().isoformat()
     metas = []
-    for mid in sorted(scores, key=scores.get, reverse=True):
-        m = info[mid]
-        released = m.get("release_date") or ""
-        if (not released or released > today or m.get("vote_count", 0) < MIN_VOTES
-                or f"tmdb:{mid}" in seen_ids or m.get("title", "").casefold() in seen_names):
+    for tid in sorted(scores, key=scores.get, reverse=True):
+        r = info[tid]
+        released = r.get(date) or ""
+        if (not released or released > today or r.get("vote_count", 0) < MIN_VOTES
+                or f"tmdb:{tid}" in seen_ids or r.get(title, "").casefold() in seen_names):
             continue
         try:
-            imdb = tmdb(f"/movie/{mid}/external_ids").get("imdb_id")
+            imdb = tmdb(f"/{kind}/{tid}/external_ids").get("imdb_id")
         except Exception:
             continue
         if not imdb or imdb in seen_ids:
             continue
-        metas.append({"id": imdb, "type": "movie", "name": m["title"],
-                      "poster": f"https://image.tmdb.org/t/p/w342{m['poster_path']}" if m.get("poster_path") else None,
-                      "description": m.get("overview", ""), "releaseInfo": released[:4]})
+        metas.append({"id": imdb, "type": stremio_type, "name": r[title],
+                      "poster": f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None,
+                      "description": r.get("overview", ""), "releaseInfo": released[:4]})
         if len(metas) == PICKS:
             break
     if not metas:
-        raise SystemExit("No picks produced, so the previous list was left in place.")
+        raise SystemExit(f"No {stremio_type} picks produced, so the previous lists were left in place.")
+    return metas
 
+def main():
+    items = library()
+    print(f"Library: {len(items)} titles")
     out = pathlib.Path("public")
-    (out / "catalog/movie").mkdir(parents=True, exist_ok=True)
-    (out / "catalog/movie/picks.json").write_text(json.dumps({"metas": metas}))
+    for stremio_type in ("movie", "series"):
+        metas = picks(items, stremio_type)
+        (out / "catalog" / stremio_type).mkdir(parents=True, exist_ok=True)
+        (out / "catalog" / stremio_type / "picks.json").write_text(json.dumps({"metas": metas}))
+        print(f"Wrote {len(metas)} {stremio_type} picks")
     (out / "manifest.json").write_text(json.dumps({
-        "id": "community.stremiopicks", "version": "1.0.0", "name": "My Picks",
-        "description": "Movies you haven't seen, based on your history. Uses TMDB data but is not endorsed or certified by TMDB.",
-        "resources": ["catalog"], "types": ["movie"], "idPrefixes": ["tt"],
-        "catalogs": [{"type": "movie", "id": "picks", "name": "Recommended for you"}]}))
-    print(f"Wrote {len(metas)} picks")
+        "id": "community.stremiopicks", "version": "1.1.0", "name": "My Picks",
+        "description": "Movies and series you haven't seen, based on your history. Uses TMDB data but is not endorsed or certified by TMDB.",
+        "resources": ["catalog"], "types": ["movie", "series"], "idPrefixes": ["tt"],
+        "catalogs": [{"type": t, "id": "picks", "name": "Recommended for you"} for t in ("movie", "series")]}))
 
 if __name__ == "__main__":
     main()
