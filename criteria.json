@@ -4,5 +4,8 @@
   "modern_from": 2000,
   "old_min_imdb_rating": 7.5,
   "old_score_weight": 0.5,
-  "picks_per_list": 80
+  "picks_per_list": 80,
+  "front_of_row": 10,
+  "days_before_slipping": 3,
+  "places_slipped_per_day": 15
 }

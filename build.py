@@ -15,6 +15,13 @@ MODERN_FROM = str(CRITERIA["modern_from"])
 OLD_MIN_RATING, OLD_WEIGHT = CRITERIA["old_min_imdb_rating"], CRITERIA["old_score_weight"]
 PICKS = CRITERIA["picks_per_list"]
 JW_SEEDS, DISLIKE = 200, 0.75   # newest JustWatch likes used; penalty per disliked title
+# Variety: picks left unwatched slip down the row for a while, then come back.
+FRONT, GRACE = CRITERIA["front_of_row"], CRITERIA["days_before_slipping"]
+STEP = CRITERIA["places_slipped_per_day"]
+BACK_TIRE, RECOVER, CYCLE = 0.35, 0.5, 10
+POOL = 3   # candidates checked per list, as a multiple of the list size
+ANIMATION = 16   # TMDB genre id
+STATE_FILE = "state.json"
 
 def fetch(url, body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
@@ -140,7 +147,48 @@ def finished_date(tid):
         return tid, show.get("last_air_date") or None
     return tid, "9999"
 
-def picks(items, stremio_type, ratings, history=(), rated=None):
+def is_anime(details):
+    """Japanese animation, or anything TMDB tags as anime. Other animation is fine."""
+    if not any(g.get("id") == ANIMATION for g in details.get("genres") or []):
+        return False
+    keywords = details.get("keywords") or {}
+    tags = keywords.get("keywords") or keywords.get("results") or []   # movie / tv
+    return (details.get("original_language") == "ja"
+            or any(k.get("name", "").casefold() == "anime" for k in tags))
+
+def details(kind, tid):
+    try:
+        return tmdb(f"/{kind}/{tid}", append_to_response="external_ids,keywords")
+    except Exception:
+        return None
+
+def rotate(candidates, tired):
+    """Best-first candidates -> the row, after moving down the ones ignored lately."""
+    def place(pair):
+        rank, meta = pair
+        return rank + STEP * max(0, tired.get(meta["id"], 0) - GRACE), rank
+    return [m for _, m in sorted(enumerate(candidates), key=place)][:PICKS]
+
+def tire(row, tired):
+    """One day's update: listed titles tire (front of the row fastest), others recover."""
+    new = {i: t - RECOVER for i, t in tired.items() if t > RECOVER}
+    for pos, meta in enumerate(row):
+        t = tired.get(meta["id"], 0) + (1 if pos < FRONT else BACK_TIRE)
+        new[meta["id"]] = round(t, 2) if t < CYCLE else 0   # start afresh
+    return new
+
+def previous_state():
+    """Yesterday's tiredness, read back from the published site."""
+    owner, _, repo = os.environ.get("GITHUB_REPOSITORY", "").partition("/")
+    if not repo:
+        return {}
+    try:
+        return fetch(f"https://{owner.lower()}.github.io/{repo}/{STATE_FILE}")
+    except Exception:
+        print("No previous variety state; starting fresh")
+        return {}
+
+def picks(items, stremio_type, ratings, history=(), rated=None, tired=None):
     kind, title, date = (("movie", "title", "release_date") if stremio_type == "movie"
                          else ("tv", "name", "first_air_date"))
     # Anything in the library at all (even one episode) is treated as seen.
@@ -167,7 +215,7 @@ def picks(items, stremio_type, ratings, history=(), rated=None):
                 info[r["id"]] = r
 
     today = datetime.date.today().isoformat()
-    metas = []
+    candidates = []
     # Better rated titles move up: the match score is scaled by the rating squared.
     # Movies are dated by release, series by when they finished.
     dated = {t: info[t].get(date) or "" for t in scores}
@@ -182,30 +230,39 @@ def picks(items, stremio_type, ratings, history=(), rated=None):
 
     ranked = sorted(scores, key=lambda t: scores[t] * (info[t].get("vote_average", 0) / 10) ** 2
                     * (OLD_WEIGHT if old(t) else 1), reverse=True)
-    for tid in ranked:
+    def suitable(tid):
         r = info[tid]
         released = r.get(date) or ""
         if scores[tid] <= 0:
-            continue
+            return False
         year = int(released[:4] or 0)
         if any((norm(r.get(title, "")), year + d) in jw_seen for d in (-1, 0, 1)):
-            continue
-        if (not released or released > today or r.get("vote_count", 0) < MIN_VOTES
-                or f"tmdb:{tid}" in seen_ids or r.get(title, "").casefold() in seen_names):
-            continue
-        try:
-            imdb = tmdb(f"/{kind}/{tid}/external_ids").get("imdb_id")
-        except Exception:
-            continue
+            return False
+        return not (not released or released > today or r.get("vote_count", 0) < MIN_VOTES
+                    or f"tmdb:{tid}" in seen_ids or r.get(title, "").casefold() in seen_names)
+
+    def candidate(tid):
+        d = details(kind, tid)
+        if not d or is_anime(d):
+            return None
+        imdb = (d.get("external_ids") or {}).get("imdb_id")
         if not imdb or imdb in seen_ids or imdb not in ratings:
-            continue
+            return None
         if old(tid) and ratings[imdb][0] < OLD_MIN_RATING:
-            continue
-        metas.append({"id": imdb, "type": stremio_type, "name": r[title],
-                      "poster": f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None,
-                      "description": r.get("overview", ""), "releaseInfo": released[:4]})
-        if len(metas) == PICKS:
-            break
+            return None
+        r = info[tid]
+        return {"id": imdb, "type": stremio_type, "name": r[title],
+                "poster": f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None,
+                "description": r.get("overview", ""), "releaseInfo": r[date][:4]}
+
+    # Collect more than a row's worth, so there is something to rotate in.
+    queue = [t for t in ranked if suitable(t)]
+    with ThreadPoolExecutor(8) as pool:
+        for start in range(0, len(queue), PICKS):
+            candidates += filter(None, pool.map(candidate, queue[start:start + PICKS]))
+            if len(candidates) >= POOL * PICKS:
+                break
+    metas = rotate(candidates[:POOL * PICKS], tired or {})
     if not metas:
         raise SystemExit(f"No {stremio_type} picks produced, so the previous lists were left in place.")
     return metas
@@ -218,11 +275,18 @@ def main():
     seen_ids = {i["_id"] for i in items}
     items = items + [{"_id": sid, "type": t} for t, sid in rated if sid not in seen_ids]
     out = pathlib.Path("public")
+    # Re-runs on the same day start from the same point, so they don't count twice.
+    state, today = previous_state(), datetime.date.today().isoformat()
+    before = state.get("before" if state.get("date") == today else "after") or {}
+    after = {}
     for stremio_type in ("movie", "series"):
-        metas = picks(items, stremio_type, ratings, history, rated)
+        tired = before.get(stremio_type) or {}
+        metas = picks(items, stremio_type, ratings, history, rated, tired)
+        after[stremio_type] = tire(metas, tired)
         (out / "catalog" / stremio_type).mkdir(parents=True, exist_ok=True)
         (out / "catalog" / stremio_type / "picks.json").write_text(json.dumps({"metas": metas}))
         print(f"Wrote {len(metas)} {stremio_type} picks")
+    (out / STATE_FILE).write_text(json.dumps({"date": today, "before": before, "after": after}))
     (out / "manifest.json").write_text(json.dumps({
         "id": "community.stremiopicks", "version": "1.1.0", "name": "My Picks",
         "description": "Movies and series you haven't seen, based on your history. Uses TMDB data but is not endorsed or certified by TMDB.",
