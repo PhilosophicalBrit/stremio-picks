@@ -162,6 +162,15 @@ def details(kind, tid):
     except Exception:
         return None
 
+def collection_parts(cid, today):
+    """The released films of a TMDB collection, oldest first. None if it can't be read."""
+    try:
+        parts = tmdb(f"/collection/{cid}")["parts"]
+    except Exception:
+        return None
+    out = [p for p in parts if "0000" < (p.get("release_date") or "") <= today]
+    return sorted(out, key=lambda p: (p["release_date"], p["id"]))
+
 def rotate(candidates, tired):
     """Best-first candidates -> the row, after moving down the ones ignored lately."""
     def place(pair):
@@ -215,7 +224,7 @@ def picks(items, stremio_type, ratings, history=(), rated=None, tired=None):
                 info[r["id"]] = r
 
     today = datetime.date.today().isoformat()
-    candidates = []
+    candidates = {}
     # Better rated titles move up: the match score is scaled by the rating squared.
     # Movies are dated by release, series by when they finished.
     dated = {t: info[t].get(date) or "" for t in scores}
@@ -241,6 +250,44 @@ def picks(items, stremio_type, ratings, history=(), rated=None, tired=None):
         return not (not released or released > today or r.get("vote_count", 0) < MIN_VOTES
                     or f"tmdb:{tid}" in seen_ids or r.get(title, "").casefold() in seen_names)
 
+    # "Watched" is stricter than "in the library": a saved but unplayed film doesn't count
+    # as having seen the earlier part of a series of films.
+    watched_ids = {i["_id"] for i in items if watched(i)} | {sid for _, sid in rated or {}}
+
+    def have_seen(part):
+        year = int(part["release_date"][:4])
+        if (f"tmdb:{part['id']}" in watched_ids
+                or any((norm(part.get("title", "")), year + d) in jw_seen for d in (-1, 0, 1))):
+            return True
+        d = details(kind, part["id"])
+        return bool(d) and (d.get("external_ids") or {}).get("imdb_id") in watched_ids
+
+    def meta(r, imdb):
+        return {"id": imdb, "type": stremio_type, "name": r[title],
+                "poster": f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None,
+                "description": r.get("overview", ""), "releaseInfo": r[date][:4]}
+
+    swapped = set()
+
+    def in_order(tid, collection, own):
+        """A sequel is only shown once the earlier films are seen. Otherwise the first unseen
+        one takes its place, whatever its rating or age."""
+        parts = collection_parts(collection["id"], today)
+        if parts is None:
+            return None
+        for part in parts:
+            if part["id"] == tid:
+                return own
+            if have_seen(part):
+                continue
+            d = details(kind, part["id"])
+            imdb = d and (d.get("external_ids") or {}).get("imdb_id")
+            if not imdb or is_anime(d):
+                return None
+            swapped.add(imdb)
+            return meta(part, imdb)
+        return own
+
     def candidate(tid):
         d = details(kind, tid)
         if not d or is_anime(d):
@@ -250,21 +297,25 @@ def picks(items, stremio_type, ratings, history=(), rated=None, tired=None):
             return None
         if old(tid) and ratings[imdb][0] < OLD_MIN_RATING:
             return None
-        r = info[tid]
-        return {"id": imdb, "type": stremio_type, "name": r[title],
-                "poster": f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None,
-                "description": r.get("overview", ""), "releaseInfo": r[date][:4]}
+        own = meta(info[tid], imdb)
+        collection = d.get("belongs_to_collection")   # only films have these
+        return in_order(tid, collection, own) if collection else own
 
     # Collect more than a row's worth, so there is something to rotate in.
     queue = [t for t in ranked if suitable(t)]
     with ThreadPoolExecutor(8) as pool:
         for start in range(0, len(queue), PICKS):
-            candidates += filter(None, pool.map(candidate, queue[start:start + PICKS]))
+            # Several sequels can lead to the same first film, so keep each id once.
+            for m in filter(None, pool.map(candidate, queue[start:start + PICKS])):
+                candidates.setdefault(m["id"], m)
             if len(candidates) >= POOL * PICKS:
                 break
-    metas = rotate(candidates[:POOL * PICKS], tired or {})
+    metas = rotate(list(candidates.values())[:POOL * PICKS], tired or {})
     if not metas:
         raise SystemExit(f"No {stremio_type} picks produced, so the previous lists were left in place.")
+    if stremio_type == "movie":
+        print(f"{stremio_type}: {sum(m['id'] in swapped for m in metas)} picks are an earlier film "
+              "shown in place of a sequel")
     return metas
 
 def main():
